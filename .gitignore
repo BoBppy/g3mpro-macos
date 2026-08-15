@@ -1,0 +1,10 @@
+# macOS and Swift build output
+.DS_Store
+.build/
+.swiftpm/
+dist/
+
+# Local reverse-engineering evidence and internal implementation plans
+research/*
+!research/README.md
+docs/superpowers/

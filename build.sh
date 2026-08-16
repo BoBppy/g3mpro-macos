@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT=${0:A:h}
 cd "$ROOT"
 
-VERSION=0.5.0
-BUILD=50
+VERSION=0.6.0
+BUILD=60
 HIDAPI_PREFIX=${HIDAPI_PREFIX:-$(brew --prefix hidapi)}
 export HIDAPI_PREFIX
 export MACOSX_DEPLOYMENT_TARGET=26.0

@@ -1,5 +1,6 @@
 import AppKit
 import CHIDBridge
+import G3MCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -7,6 +8,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private let batteryHistory = BatteryHistory()
   private let bleBattery = BLEBatteryMonitor()
 
+  private var connectionMode: G3MConnectionMode = .disconnected
+  private var bluetoothSnapshot: BLEMouseSnapshot?
+  private var receiverReadInProgress = false
   private var snapshot: G3MSnapshot?
   private var draftProfile: [UInt8] = []
   private var runtimeStage: Int?
@@ -51,17 +55,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if let path = Bundle.main.path(forResource: "G3MProControl", ofType: "icns") {
       NSApp.applicationIconImage = NSImage(contentsOfFile: path)
     }
+    bleBattery.stateChanged = { [weak self] state in
+      self?.handleBluetoothState(state)
+    }
+
     buildWindow()
+    updateNavigationAvailability()
     showPage(0)
 
-    // First attempt the real device operation. IOHIDCheckAccess can report a
-    // stale state after an app is rebuilt, while the receiver is already usable.
     DispatchQueue.main.async { [weak self] in self?.refresh() }
-
-    bleBattery.update = { [weak self] value in
-      guard let self, self.snapshot?.battery == nil, let value else { return }
-      self.showBattery(value)
-    }
   }
 
   func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
@@ -69,11 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
-    stageMonitorTimer?.invalidate()
-    stageMonitorTimer = nil
-    if let error = service.stopStageButtonMonitor() {
-      NSLog("G3M Pro Control：退出时恢复 DPI 按键映射失败：%@", error)
-    }
+    stopStageButtonSync(logContext: "退出时")
   }
 
   private func buildWindow() {
@@ -178,7 +176,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func showPage(_ index: Int) {
-    selectedPage = max(0, min(2, index))
+    let requestedPage = max(0, min(2, index))
+    selectedPage = connectionMode.supportsConfiguration ? requestedPage : 0
     navigation.selectedSegment = selectedPage
     for subview in contentHost.subviews {
       subview.removeFromSuperview()
@@ -229,7 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   private func overviewPage() -> NSView {
     let summary = cardStack(padding: 20, spacing: 15)
-    summary.stack.addArrangedSubview(sectionTitle("当前设置", "来自 G3M Pro 2.4G 接收器"))
+    summary.stack.addArrangedSubview(sectionTitle("当前设置", connectionSourceText))
 
     currentDPI.font = .monospacedDigitSystemFont(ofSize: 34, weight: .semibold)
     currentRate.font = .monospacedDigitSystemFont(ofSize: 27, weight: .semibold)
@@ -239,9 +238,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     batteryDetail.maximumNumberOfLines = 2
     batteryDetail.lineBreakMode = .byWordWrapping
 
+    let rateDetail = snapshot == nil ? "当前连接不可读取" : "Hz"
     let metrics = NSStackView(views: [
       metric("DPI", currentDPI, currentStage),
-      metric("回报率", currentRate, label("Hz", 11, .regular, .secondaryLabelColor)),
+      metric("回报率", currentRate, label(rateDetail, 11, .regular, .secondaryLabelColor)),
       metric("电量", batteryValue, batteryDetail),
     ])
     metrics.orientation = .horizontal
@@ -252,7 +252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     metrics.widthAnchor.constraint(equalTo: summary.stack.widthAnchor).isActive = true
 
     let quick = cardStack(padding: 20, spacing: 12)
-    quick.stack.addArrangedSubview(sectionTitle("快速切换", "选择板载档位；每档当前数值显示在下方"))
+    quick.stack.addArrangedSubview(sectionTitle("DPI 档位", stageSectionDetail))
     let stageControl = NSSegmentedControl(
       labels: (1...7).map(String.init),
       trackingMode: .selectOne,
@@ -260,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       action: #selector(overviewStageChanged(_:))
     )
     stageControl.selectedSegment = runtimeStage ?? snapshot?.activeStage ?? -1
+    stageControl.isEnabled = connectionMode.supportsConfiguration
     quick.stack.addArrangedSubview(stageControl)
     stageControl.widthAnchor.constraint(equalTo: quick.stack.widthAnchor).isActive = true
 
@@ -463,6 +464,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func setStage(_ stage: Int) {
+    guard connectionMode.supportsConfiguration else {
+      showPage(0)
+      return
+    }
     guard !stageOperationInProgress else {
       showPage(selectedPage)
       return
@@ -526,6 +531,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   @objc private func rateChanged() {
+    guard connectionMode.supportsConfiguration, draftProfile.count == 84 else {
+      showPage(0)
+      return
+    }
     let selected = rateControl.selectedSegment
     setBusy("正在设置回报率…")
     service.setRate(selected) { [weak self] result in
@@ -541,7 +550,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   @objc private func applyDPI() {
-    guard let snapshot, draftProfile.count == 84 else { return }
+    guard connectionMode.supportsConfiguration, let snapshot, draftProfile.count == 84 else {
+      return
+    }
     var profile = draftProfile
     for stage in 0..<7 {
       let value = max(50, min(26_000, dpiFields[stage].integerValue))
@@ -554,7 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   @objc private func applyAdvanced() {
-    guard draftProfile.count == 84 else { return }
+    guard connectionMode.supportsConfiguration, draftProfile.count == 84 else { return }
     draftProfile[78] = lineCorrection.state == .on ? 1 : 0
     draftProfile[79] = UInt8(debouncePopup.indexOfSelectedItem)
     draftProfile[80] = UInt8(liftPopup.indexOfSelectedItem)
@@ -563,7 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func persistDraft(message: String) {
-    guard let snapshot else { return }
+    guard connectionMode.supportsConfiguration, let snapshot else { return }
     setBusy("正在写入板载配置…")
     service.writeProfile(
       draftProfile,
@@ -589,32 +600,134 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func refresh() {
-    setBusy("正在读取鼠标…")
+    guard !receiverReadInProgress else { return }
+    receiverReadInProgress = true
+    setBusy("正在检测连接…")
+    bleBattery.refresh()
     service.readSnapshot { [weak self] result in
       guard let self else { return }
+      self.receiverReadInProgress = false
       switch result {
       case .success(let value):
-        self.snapshot = value
-        self.draftProfile = value.profile
-        // A verified profile write is now the source of truth. Do not
-        // preserve a stale local selection across an explicit refresh.
-        self.runtimeStage = value.activeStage
-        self.setReady("2.4G 已连接")
-        if let battery = value.battery {
-          self.showBattery(battery)
-        } else {
-          self.bleBattery.refresh()
-        }
-        self.startStageButtonSync()
-        self.showPage(self.selectedPage)
+        self.enterReceiverMode(value)
       case .failure(let error):
-        self.setError(error.localizedDescription)
+        self.enterReceiverFallback(error: error)
       }
     }
   }
 
+  private func enterReceiverMode(_ value: G3MSnapshot) {
+    connectionMode = G3MConnectionMode.resolve(
+      receiverConnected: true,
+      bluetoothDeviceName: bluetoothSnapshot?.name
+    )
+    snapshot = value
+    draftProfile = value.profile
+    runtimeStage = value.activeStage
+    updateNavigationAvailability()
+    setReady("2.4G 已连接")
+    if let battery = value.battery {
+      showBattery(battery)
+    } else if let battery = bluetoothSnapshot?.battery {
+      showBattery(battery)
+    }
+    startStageButtonSync()
+    showPage(selectedPage)
+  }
+
+  private func enterReceiverFallback(error: G3MProtocolError) {
+    switch bleBattery.state {
+    case .connected(let device):
+      enterBluetoothMode(device)
+    case .searching:
+      enterSearchingMode()
+    case .disconnected, .unavailable:
+      enterDisconnectedMode()
+      NSLog("G3M Pro Control: receiver read failed: %@", error.localizedDescription)
+    }
+  }
+
+  private func handleBluetoothState(_ state: BLEBatteryMonitorState) {
+    switch state {
+    case .connected(let device):
+      bluetoothSnapshot = device
+      if let battery = device.battery, snapshot?.battery == nil {
+        showBattery(battery)
+      }
+      if snapshot == nil, !receiverReadInProgress {
+        enterBluetoothMode(device)
+      }
+    case .searching:
+      if snapshot == nil, !receiverReadInProgress {
+        enterSearchingMode()
+      }
+    case .disconnected, .unavailable:
+      let wasBluetooth: Bool
+      if case .bluetooth = connectionMode {
+        wasBluetooth = true
+      } else {
+        wasBluetooth = false
+      }
+      bluetoothSnapshot = nil
+      if wasBluetooth, snapshot == nil, !receiverReadInProgress {
+        refresh()
+      } else if snapshot == nil, !receiverReadInProgress {
+        enterDisconnectedMode()
+      }
+    }
+  }
+
+  private func enterBluetoothMode(_ device: BLEMouseSnapshot) {
+    clearReceiverState()
+    connectionMode = G3MConnectionMode.resolve(
+      receiverConnected: false,
+      bluetoothDeviceName: device.name
+    )
+    bluetoothSnapshot = device
+    updateNavigationAvailability()
+    if let battery = device.battery {
+      showBattery(battery)
+    } else {
+      clearBatteryDisplay(detail: "正在读取 Bluetooth 电量…")
+    }
+    setReady("Bluetooth 已连接 · 只读")
+    showPage(0)
+  }
+
+  private func enterSearchingMode() {
+    clearReceiverState()
+    connectionMode = G3MConnectionMode.resolve(
+      receiverConnected: false,
+      bluetoothDeviceName: nil
+    )
+    updateNavigationAvailability()
+    setBusy("正在查找 G3M Pro…")
+    showPage(0)
+  }
+
+  private func enterDisconnectedMode() {
+    clearReceiverState()
+    connectionMode = G3MConnectionMode.resolve(
+      receiverConnected: false,
+      bluetoothDeviceName: nil
+    )
+    bluetoothSnapshot = nil
+    updateNavigationAvailability()
+    clearBatteryDisplay(detail: "等待设备")
+    setError("未检测到 G3M Pro")
+    showPage(0)
+  }
+
+  private func clearReceiverState() {
+    stopStageButtonSync(logContext: "切换连接时")
+    snapshot = nil
+    draftProfile.removeAll(keepingCapacity: true)
+    runtimeStage = nil
+    stageOperationInProgress = false
+  }
+
   private func startStageButtonSync() {
-    guard !stageSyncActive else { return }
+    guard connectionMode == .receiver, !stageSyncActive else { return }
     service.startStageButtonMonitor { [weak self] result in
       guard let self else { return }
       switch result {
@@ -645,18 +758,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       let next = enabled.first(where: { $0 > current }) ?? enabled[0]
       setStage(next)
     case .failure(let error):
-      stageMonitorTimer?.invalidate()
-      stageMonitorTimer = nil
-      stageSyncActive = false
-      setError(error.localizedDescription)
-      showPage(selectedPage)
+      stopStageButtonSync(logContext: "监听失败后")
+      NSLog("G3M Pro Control: DPI button monitoring failed: %@", error.localizedDescription)
+      refresh()
     }
+  }
+
+  private func stopStageButtonSync(logContext: String) {
+    stageMonitorTimer?.invalidate()
+    stageMonitorTimer = nil
+    let shouldRestore = stageSyncActive
+    stageSyncActive = false
+    guard shouldRestore, let error = service.stopStageButtonMonitor() else { return }
+    NSLog("G3M Pro Control：%@恢复 DPI 按键映射失败：%@", logContext, error)
   }
 
   private func updateHeadline() {
     guard let snapshot else {
       currentDPI.stringValue = "—"
-      currentStage.stringValue = "等待设备"
+      switch connectionMode {
+      case .bluetooth:
+        currentStage.stringValue = "Bluetooth 只读"
+      case .disconnected:
+        currentStage.stringValue = "等待设备"
+      case .receiver:
+        currentStage.stringValue = "正在读取"
+      }
       currentRate.stringValue = "—"
       return
     }
@@ -675,6 +802,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let presentation = batteryHistory.presentation(for: value)
     batteryDetail.stringValue = presentation.detail
     batteryDetail.toolTip = presentation.tooltip
+  }
+
+  private func clearBatteryDisplay(detail: String) {
+    batteryValue.stringValue = "—"
+    batteryDetail.stringValue = detail
+    batteryDetail.toolTip = nil
+  }
+
+  private func updateNavigationAvailability() {
+    let enabled = connectionMode.supportsConfiguration
+    navigation.setEnabled(enabled, forSegment: 1)
+    navigation.setEnabled(enabled, forSegment: 2)
+    navigation.toolTip = enabled ? nil : "性能设置需要 2.4G 接收器"
+  }
+
+  private var connectionSourceText: String {
+    switch connectionMode {
+    case .receiver:
+      return "G3M Pro · 2.4G 接收器"
+    case .bluetooth(let deviceName):
+      return "\(deviceName) · Bluetooth 只读"
+    case .disconnected:
+      return "尚未连接 G3M Pro"
+    }
+  }
+
+  private var stageSectionDetail: String {
+    switch connectionMode {
+    case .receiver:
+      return "选择档位后写入板载配置"
+    case .bluetooth:
+      return "连接 2.4G 接收器后可用"
+    case .disconnected:
+      return "等待 2.4G 接收器"
+    }
   }
 
   private func setBusy(_ text: String) {

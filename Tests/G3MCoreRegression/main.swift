@@ -88,14 +88,39 @@ private func testDurationFormatting() {
   expect(BatteryDurationFormatter.string(seconds: 120 * hour) == "5 天", "whole-day formatting")
 }
 
+@MainActor
+private func testConnectionResolution() {
+  let receiver = G3MConnectionMode.resolve(
+    receiverConnected: true,
+    bluetoothDeviceName: "G3M Pro"
+  )
+  expect(receiver == .receiver, "receiver must take priority over Bluetooth")
+  expect(receiver.supportsConfiguration, "receiver should support configuration")
+
+  let bluetooth = G3MConnectionMode.resolve(
+    receiverConnected: false,
+    bluetoothDeviceName: "G3M Pro"
+  )
+  expect(bluetooth == .bluetooth(deviceName: "G3M Pro"), "Bluetooth device should be retained")
+  expect(!bluetooth.supportsConfiguration, "Bluetooth must remain read-only")
+
+  let disconnected = G3MConnectionMode.resolve(
+    receiverConnected: false,
+    bluetoothDeviceName: nil
+  )
+  expect(disconnected == .disconnected, "missing transports should resolve to disconnected")
+  expect(!disconnected.supportsConfiguration, "disconnected mode must not expose configuration")
+}
+
 testMixedUseEstimate()
 testInsufficientObservation()
 testChargingReset()
 testGaugeBounce()
 testDurationFormatting()
+testConnectionResolution()
 
 if failures.isEmpty {
-  print("battery estimator regression: PASS")
+  print("G3M core regression: PASS")
 } else {
   for failure in failures {
     FileHandle.standardError.write(Data(("FAIL: \(failure)\n").utf8))

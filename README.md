@@ -1,17 +1,18 @@
 # G3M Pro Control for macOS
 
-原生 Apple Silicon 工具，通过 G3M Pro 2.4G 接收器读取和写入板载配置。
+原生 Apple Silicon 工具。2.4G 模式可读取和写入板载配置，Bluetooth 模式提供连接状态与电量只读视图。
 
 ## 支持范围
 
 - macOS 26
 - Apple Silicon `arm64`
 - HECATE / 漫步者 G3M Pro 2.4G 接收器：`VID 320F / PID 706E`
-- 蓝牙模式仅读取标准 Battery Service 电量；DPI 和回报率配置需要 2.4G 接收器
+- Bluetooth 模式自动识别设备并订阅标准 Battery Service 电量；DPI 和回报率配置需要 2.4G 接收器
 
-## 已验证功能
+## 功能
 
 - 读取当前板载配置、传感器型号、DPI 步进和电量
+- 自动区分 2.4G 完整控制、Bluetooth 只读和未连接状态，切换连接时不保留旧配置值
 - 显示并编辑 7 个 DPI 档位，按传感器支持的步进编码
 - 切换当前 DPI 档位，并在完整 profile 写入后读回确认
 - 鼠标 DPI 按键与软件界面双向同步；退出时恢复原始按键映射
@@ -49,11 +50,11 @@ open "dist/G3M Pro Control.app"
 ./Tools/run_regressions.sh
 ```
 
-脚本执行纯 Swift 电量算法回归、C HID 按键监听 mock，以及 Swift 格式检查。真机发布前仍需检查 2.4G 连接、DPI 档位、回报率、退出映射恢复和系统日志。
+脚本执行纯 Swift 连接与电量算法回归、C HID 按键监听 mock，以及 Swift 格式检查。真机发布前仍需检查 2.4G 连接、DPI 档位、回报率、退出映射恢复和系统日志。
 
 ## 项目结构
 
-- `Sources/G3MCore`：可独立验证的电量估算与格式化
+- `Sources/G3MCore`：可独立验证的连接能力、电量估算与格式化
 - `Sources/G3MProControl`：AppKit 界面、配置模型、持久化和 BLE 电量
 - `Sources/CHIDBridge`：已验证的 64 字节 HID 协议和设备会话
 - `Tests/G3MCoreRegression`：无需完整 Xcode 的 Swift 回归程序
